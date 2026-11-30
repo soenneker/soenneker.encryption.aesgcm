@@ -1,4 +1,5 @@
 using System;
+using System.Buffers.Text;
 using System.Security.Cryptography;
 using System.Text;
 using Soenneker.Extensions.String;
@@ -271,8 +272,24 @@ public static class AesGcmUtil
     {
         payload.Validate();
 
-        return
-            $"{prefix}:{Convert.ToBase64String(payload.Nonce)}:{Convert.ToBase64String(payload.Ciphertext)}:{Convert.ToBase64String(payload.Tag)}";
+        int length = checked(prefix.Length + 3 + Base64.GetMaxEncodedToUtf8Length(payload.Nonce.Length) +
+            Base64.GetMaxEncodedToUtf8Length(payload.Ciphertext.Length) + Base64.GetMaxEncodedToUtf8Length(payload.Tag.Length));
+        return string.Create(length, (prefix, payload), static (destination, state) =>
+        {
+            state.prefix.AsSpan().CopyTo(destination);
+            destination = destination[state.prefix.Length..];
+            WriteField(ref destination, state.payload.Nonce);
+            WriteField(ref destination, state.payload.Ciphertext);
+            WriteField(ref destination, state.payload.Tag);
+        });
+
+        static void WriteField(ref Span<char> remaining, byte[] value)
+        {
+            remaining[0] = ':';
+            if (!Convert.TryToBase64Chars(value, remaining[1..], out int written))
+                throw new InvalidOperationException("Insufficient space for Base64 field.");
+            remaining = remaining[(written + 1)..];
+        }
     }
 
     private static AesGcmEncryptedPayload Decode(string encryptedValue, string expectedPrefix)
@@ -282,19 +299,33 @@ public static class AesGcmUtil
 
         ValidatePrefix(expectedPrefix);
 
-        string[] parts = encryptedValue.Split(':');
+        ReadOnlySpan<char> value = encryptedValue;
+        Span<Range> parts = stackalloc Range[5];
 
-        if (parts.Length != 4 || !string.Equals(parts[0], expectedPrefix, StringComparison.Ordinal))
+        if (value.Split(parts, ':') != 4 || !value[parts[0]].SequenceEqual(expectedPrefix))
             throw new FormatException("AES-GCM payload is not in a supported encrypted format.");
 
-        byte[] nonce = parts[1].ToBytesFromBase64();
-        byte[] ciphertext = parts[2].ToBytesFromBase64();
-        byte[] tag = parts[3].ToBytesFromBase64();
+        byte[] nonce = DecodeField(value[parts[1]]);
+        byte[] ciphertext = DecodeField(value[parts[2]]);
+        byte[] tag = DecodeField(value[parts[3]]);
 
         var payload = new AesGcmEncryptedPayload(nonce, ciphertext, tag);
         payload.Validate();
 
         return payload;
+    }
+
+    private static byte[] DecodeField(ReadOnlySpan<char> field)
+    {
+        if (Base64.IsValid(field, out int length))
+        {
+            if (length == 0) return [];
+            byte[] bytes = new byte[length];
+            if (Convert.TryFromBase64Chars(field, bytes, out _))
+                return bytes;
+        }
+        // Preserve Convert's acceptance rules and exception behavior for noncanonical input.
+        return Convert.FromBase64String(field.ToString());
     }
 
     private static void ValidateKeyMaterial(string keyMaterial)
