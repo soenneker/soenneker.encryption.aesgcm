@@ -16,10 +16,15 @@ public sealed record AesGcmEncryptedPayload(byte[] Nonce, byte[] Ciphertext, byt
         ArgumentNullException.ThrowIfNull(Ciphertext);
         ArgumentNullException.ThrowIfNull(Tag);
 
-        if (Nonce.Length != AesGcmConstants.NonceSizeInBytes)
+        ValidateLengths(Nonce.Length, Tag.Length);
+    }
+
+    internal static void ValidateLengths(int nonceLength, int tagLength)
+    {
+        if (nonceLength != AesGcmConstants.NonceSizeInBytes)
             throw new ArgumentException($"AES-GCM nonce must be {AesGcmConstants.NonceSizeInBytes} bytes.", nameof(Nonce));
 
-        if (Tag.Length != AesGcmConstants.TagSizeInBytes)
+        if (tagLength != AesGcmConstants.TagSizeInBytes)
             throw new ArgumentException($"AES-GCM tag must be {AesGcmConstants.TagSizeInBytes} bytes.", nameof(Tag));
     }
 }

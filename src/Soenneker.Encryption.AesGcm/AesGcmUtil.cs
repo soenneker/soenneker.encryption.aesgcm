@@ -1,9 +1,9 @@
 using System;
+using System.Buffers;
 using System.Buffers.Text;
 using System.Security.Cryptography;
 using System.Text;
 using Soenneker.Extensions.String;
-using Soenneker.Hashing.Sha256;
 
 namespace Soenneker.Encryption.AesGcm;
 
@@ -12,7 +12,7 @@ namespace Soenneker.Encryption.AesGcm;
 /// </summary>
 public static class AesGcmUtil
 {
-    private static readonly Sha256HashingUtil _sha256 = new();
+    private const int _stackLimit = 512;
 
     /// <summary>
     /// Encrypts a UTF-8 string and returns an encoded payload in the format prefix:nonce:ciphertext:tag.
@@ -28,30 +28,39 @@ public static class AesGcmUtil
         ArgumentNullException.ThrowIfNull(plaintext);
         ValidatePrefix(prefix);
 
-        byte[] plaintextBytes = plaintext.ToBytes();
-        byte[]? associatedDataBytes = associatedData is null ? null : associatedData.ToBytes();
-        byte[]? key = null;
+        ValidateKeyMaterial(keyMaterial);
 
-        try
+        int byteCount = Encoding.UTF8.GetByteCount(plaintext);
+        int length = checked(prefix.Length + 3 + Base64.GetMaxEncodedToUtf8Length(AesGcmConstants.NonceSizeInBytes) +
+            Base64.GetMaxEncodedToUtf8Length(byteCount) + Base64.GetMaxEncodedToUtf8Length(AesGcmConstants.TagSizeInBytes));
+        return string.Create(length, (plaintext, keyMaterial, associatedData, prefix, byteCount), static (destination, state) =>
         {
-            key = BuildKey(keyMaterial);
+            Span<byte> nonce = stackalloc byte[AesGcmConstants.NonceSizeInBytes];
+            Span<byte> tag = stackalloc byte[AesGcmConstants.TagSizeInBytes];
+            RandomNumberGenerator.Fill(nonce);
+            int size = checked(state.byteCount + Encoding.UTF8.GetByteCount(state.associatedData.AsSpan()));
+            byte[]? rented = null;
+            Span<byte> buffer = size <= _stackLimit ? stackalloc byte[size] : (rented = ArrayPool<byte>.Shared.Rent(size)).AsSpan(0, size);
+            try
+            {
+                Span<byte> data = buffer[..state.byteCount];
+                Span<byte> aad = buffer[state.byteCount..];
+                Encoding.UTF8.GetBytes(state.plaintext, data);
+                Encoding.UTF8.GetBytes(state.associatedData.AsSpan(), aad);
+                using var aes = CreateCipher(state.keyMaterial);
+                aes.Encrypt(nonce, data, data, tag, aad);
 
-            AesGcmEncryptedPayload payload = associatedDataBytes is null
-                ? EncryptWithKey(plaintextBytes, key, ReadOnlySpan<byte>.Empty)
-                : EncryptWithKey(plaintextBytes, key, associatedDataBytes);
-
-            return Encode(payload, prefix);
-        }
-        finally
-        {
-            CryptographicOperations.ZeroMemory(plaintextBytes);
-
-            if (associatedDataBytes is not null)
-                CryptographicOperations.ZeroMemory(associatedDataBytes);
-
-            if (key is not null)
-                CryptographicOperations.ZeroMemory(key);
-        }
+                state.prefix.AsSpan().CopyTo(destination);
+                destination = destination[state.prefix.Length..];
+                WriteField(ref destination, nonce);
+                WriteField(ref destination, data);
+                WriteField(ref destination, tag);
+            }
+            finally
+            {
+                Clear(buffer, rented);
+            }
+        });
     }
 
     /// <summary>
@@ -67,30 +76,39 @@ public static class AesGcmUtil
     {
         ValidateKeyMaterial(keyMaterial);
 
-        AesGcmEncryptedPayload payload = Decode(encryptedValue, expectedPrefix);
-        byte[]? associatedDataBytes = associatedData is null ? null : associatedData.ToBytes();
-        byte[]? key = null;
-        byte[]? plaintextBytes = null;
+        if (encryptedValue.IsNullOrWhiteSpace())
+            throw new ArgumentException("AES-GCM encrypted value is required.", nameof(encryptedValue));
 
+        ValidatePrefix(expectedPrefix);
+        ReadOnlySpan<char> value = encryptedValue;
+        Span<Range> parts = stackalloc Range[5];
+        if (value.Split(parts, ':') != 4 || !value[parts[0]].SequenceEqual(expectedPrefix))
+            throw new FormatException("AES-GCM payload is not in a supported encrypted format.");
+
+        Span<byte> nonce = stackalloc byte[AesGcmConstants.NonceSizeInBytes];
+        Span<byte> tag = stackalloc byte[AesGcmConstants.TagSizeInBytes];
+        ReadOnlySpan<char> ciphertext = value[parts[2]];
+        int capacity = Base64.GetMaxDecodedFromUtf8Length(ciphertext.Length);
+        int size = checked(capacity + Encoding.UTF8.GetByteCount(associatedData.AsSpan()));
+        byte[]? rented = null;
+        Span<byte> buffer = size <= _stackLimit ? stackalloc byte[size] : (rented = ArrayPool<byte>.Shared.Rent(size)).AsSpan(0, size);
         try
         {
-            key = BuildKey(keyMaterial);
-            plaintextBytes = associatedDataBytes is null
-                ? DecryptWithKey(payload, key, ReadOnlySpan<byte>.Empty)
-                : DecryptWithKey(payload, key, associatedDataBytes);
+            int nonceLength = DecodeField(value[parts[1]], nonce);
+            int dataLength = DecodeField(ciphertext, buffer[..capacity]);
+            int tagLength = DecodeField(value[parts[3]], tag);
+            AesGcmEncryptedPayload.ValidateLengths(nonceLength, tagLength);
 
-            return Encoding.UTF8.GetString(plaintextBytes);
+            Span<byte> data = buffer[..dataLength];
+            Span<byte> aad = buffer[capacity..];
+            Encoding.UTF8.GetBytes(associatedData.AsSpan(), aad);
+            using var aes = CreateCipher(keyMaterial);
+            aes.Decrypt(nonce, data, tag, data, aad);
+            return Encoding.UTF8.GetString(data);
         }
         finally
         {
-            if (plaintextBytes is not null)
-                CryptographicOperations.ZeroMemory(plaintextBytes);
-
-            if (associatedDataBytes is not null)
-                CryptographicOperations.ZeroMemory(associatedDataBytes);
-
-            if (key is not null)
-                CryptographicOperations.ZeroMemory(key);
+            Clear(buffer, rented);
         }
     }
 
@@ -140,11 +158,11 @@ public static class AesGcmUtil
     public static AesGcmEncryptedPayload Encrypt(ReadOnlySpan<byte> plaintext, ReadOnlySpan<byte> keyMaterial,
         ReadOnlySpan<byte> associatedData)
     {
-        byte[] key = BuildKey(keyMaterial);
-
+        Span<byte> key = stackalloc byte[32];
         try
         {
-            return EncryptWithKey(plaintext, key, associatedData);
+            int length = WriteKey(keyMaterial, key);
+            return EncryptWithKey(plaintext, key[..length], associatedData);
         }
         finally
         {
@@ -176,11 +194,11 @@ public static class AesGcmUtil
         ArgumentNullException.ThrowIfNull(payload);
         payload.Validate();
 
-        byte[] key = BuildKey(keyMaterial);
-
+        Span<byte> key = stackalloc byte[32];
         try
         {
-            return DecryptWithKey(payload, key, associatedData);
+            int length = WriteKey(keyMaterial, key);
+            return DecryptWithKey(payload, key[..length], associatedData);
         }
         finally
         {
@@ -197,26 +215,15 @@ public static class AesGcmUtil
     {
         ValidateKeyMaterial(keyMaterial);
 
-        Span<byte> decoded = stackalloc byte[32];
+        Span<byte> key = stackalloc byte[32];
         try
         {
-            if (Convert.TryFromBase64String(keyMaterial, decoded, out int written) && IsValidAesKeyLength(written))
-                return decoded[..written].ToArray();
+            int length = WriteKey(keyMaterial, key);
+            return key[..length].ToArray();
         }
         finally
         {
-            CryptographicOperations.ZeroMemory(decoded);
-        }
-
-        byte[] keyMaterialBytes = keyMaterial.ToBytes();
-
-        try
-        {
-            return _sha256.Hash(keyMaterialBytes);
-        }
-        finally
-        {
-            CryptographicOperations.ZeroMemory(keyMaterialBytes);
+            CryptographicOperations.ZeroMemory(key);
         }
     }
 
@@ -227,13 +234,61 @@ public static class AesGcmUtil
     /// <returns>The resulting byte[].</returns>
     public static byte[] BuildKey(ReadOnlySpan<byte> keyMaterial)
     {
+        Span<byte> key = stackalloc byte[32];
+        try
+        {
+            int length = WriteKey(keyMaterial, key);
+            return key[..length].ToArray();
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(key);
+        }
+    }
+
+    private static int WriteKey(ReadOnlySpan<byte> keyMaterial, Span<byte> key)
+    {
         if (keyMaterial.IsEmpty)
             throw new ArgumentException("AES key material is required.", nameof(keyMaterial));
 
-        if (IsValidAesKeyLength(keyMaterial.Length))
-            return keyMaterial.ToArray();
+        if (!IsValidAesKeyLength(keyMaterial.Length))
+            return SHA256.HashData(keyMaterial, key);
 
-        return _sha256.Hash(keyMaterial);
+        keyMaterial.CopyTo(key);
+        return keyMaterial.Length;
+    }
+
+    private static System.Security.Cryptography.AesGcm CreateCipher(string keyMaterial)
+    {
+        Span<byte> key = stackalloc byte[32];
+        try
+        {
+            int length = WriteKey(keyMaterial, key);
+            return new System.Security.Cryptography.AesGcm(key[..length], AesGcmConstants.TagSizeInBytes);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(key);
+        }
+    }
+
+    private static int WriteKey(string keyMaterial, Span<byte> key)
+    {
+        if (Convert.TryFromBase64String(keyMaterial, key, out int written) && IsValidAesKeyLength(written))
+            return written;
+
+        int size = Encoding.UTF8.GetByteCount(keyMaterial);
+        byte[]? rented = null;
+        Span<byte> bytes = size <= _stackLimit ? stackalloc byte[size] : (rented = ArrayPool<byte>.Shared.Rent(size)).AsSpan(0, size);
+        try
+        {
+            Encoding.UTF8.GetBytes(keyMaterial, bytes);
+            return SHA256.HashData(bytes, key);
+        }
+        finally
+        {
+            Clear(bytes, rented);
+        }
     }
 
     private static AesGcmEncryptedPayload EncryptWithKey(ReadOnlySpan<byte> plaintext, ReadOnlySpan<byte> key,
@@ -268,64 +323,31 @@ public static class AesGcmUtil
         }
     }
 
-    private static string Encode(AesGcmEncryptedPayload payload, string prefix)
+    private static void Clear(Span<byte> bytes, byte[]? rented)
     {
-        payload.Validate();
-
-        int length = checked(prefix.Length + 3 + Base64.GetMaxEncodedToUtf8Length(payload.Nonce.Length) +
-            Base64.GetMaxEncodedToUtf8Length(payload.Ciphertext.Length) + Base64.GetMaxEncodedToUtf8Length(payload.Tag.Length));
-        return string.Create(length, (prefix, payload), static (destination, state) =>
-        {
-            state.prefix.AsSpan().CopyTo(destination);
-            destination = destination[state.prefix.Length..];
-            WriteField(ref destination, state.payload.Nonce);
-            WriteField(ref destination, state.payload.Ciphertext);
-            WriteField(ref destination, state.payload.Tag);
-        });
-
-        static void WriteField(ref Span<char> remaining, byte[] value)
-        {
-            remaining[0] = ':';
-            if (!Convert.TryToBase64Chars(value, remaining[1..], out int written))
-                throw new InvalidOperationException("Insufficient space for Base64 field.");
-            remaining = remaining[(written + 1)..];
-        }
+        CryptographicOperations.ZeroMemory(bytes);
+        if (rented is not null)
+            ArrayPool<byte>.Shared.Return(rented);
     }
 
-    private static AesGcmEncryptedPayload Decode(string encryptedValue, string expectedPrefix)
+    private static void WriteField(ref Span<char> remaining, scoped ReadOnlySpan<byte> value)
     {
-        if (encryptedValue.IsNullOrWhiteSpace())
-            throw new ArgumentException("AES-GCM encrypted value is required.", nameof(encryptedValue));
-
-        ValidatePrefix(expectedPrefix);
-
-        ReadOnlySpan<char> value = encryptedValue;
-        Span<Range> parts = stackalloc Range[5];
-
-        if (value.Split(parts, ':') != 4 || !value[parts[0]].SequenceEqual(expectedPrefix))
-            throw new FormatException("AES-GCM payload is not in a supported encrypted format.");
-
-        byte[] nonce = DecodeField(value[parts[1]]);
-        byte[] ciphertext = DecodeField(value[parts[2]]);
-        byte[] tag = DecodeField(value[parts[3]]);
-
-        var payload = new AesGcmEncryptedPayload(nonce, ciphertext, tag);
-        payload.Validate();
-
-        return payload;
+        remaining[0] = ':';
+        if (!Convert.TryToBase64Chars(value, remaining[1..], out int written))
+            throw new InvalidOperationException("Insufficient space for Base64 field.");
+        remaining = remaining[(written + 1)..];
     }
 
-    private static byte[] DecodeField(ReadOnlySpan<char> field)
+    private static int DecodeField(ReadOnlySpan<char> field, Span<byte> destination)
     {
+        if (Convert.TryFromBase64Chars(field, destination, out int written))
+            return written;
+
+        // Distinguish a valid but oversized nonce or tag from malformed Base64.
         if (Base64.IsValid(field, out int length))
-        {
-            if (length == 0) return [];
-            byte[] bytes = new byte[length];
-            if (Convert.TryFromBase64Chars(field, bytes, out _))
-                return bytes;
-        }
-        // Preserve Convert's acceptance rules and exception behavior for noncanonical input.
-        return Convert.FromBase64String(field.ToString());
+            return length;
+
+        return Convert.FromBase64String(field.ToString()).Length;
     }
 
     private static void ValidateKeyMaterial(string keyMaterial)

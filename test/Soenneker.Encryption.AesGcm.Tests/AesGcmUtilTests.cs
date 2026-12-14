@@ -72,6 +72,23 @@ public sealed class AesGcmUtilTests : HostedUnitTest
     }
 
     [Test]
+    public void Large_unicode_payload_supports_base64_whitespace_and_rejects_oversized_fields()
+    {
+        string key = new('k', 1024);
+        string plaintext = new('\u754c', 4096);
+        string aad = new('x', 1024);
+        string[] parts = AesGcmUtil.Encrypt(plaintext, key, aad).Split(':');
+        parts[2] = parts[2].Insert(8, "\r\n ");
+        AesGcmUtil.Decrypt(string.Join(':', parts), key, aad).Should().Be(plaintext);
+
+        parts[1] += "AAAA";
+        AesGcmUtil.TryDecrypt(string.Join(':', parts), key, out _, aad).Should().BeFalse();
+        parts[1] = parts[1][..^4];
+        parts[3] = Convert.ToBase64String(new byte[17]);
+        AesGcmUtil.TryDecrypt(string.Join(':', parts), key, out _, aad).Should().BeFalse();
+    }
+
+    [Test]
     public void Byte_payload_roundtrip()
     {
         byte[] key = RandomNumberGenerator.GetBytes(32);
