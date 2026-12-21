@@ -110,6 +110,33 @@ public sealed class AesGcmUtilTests : HostedUnitTest
     }
 
     [Test]
+    public void TryDecrypt_accepts_empty_plaintext_and_rejects_invalid_fields()
+    {
+        string key = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32));
+        string encrypted = AesGcmUtil.Encrypt(string.Empty, key, prefix: "custom");
+
+        AesGcmUtil.TryDecrypt(encrypted, key, out string? plaintext, expectedPrefix: "custom").Should().BeTrue();
+        plaintext.Should().BeEmpty();
+
+        foreach (string prefix in new[] { "v1", "", "custom:" })
+        {
+            AesGcmUtil.TryDecrypt(encrypted, key, out plaintext, expectedPrefix: prefix).Should().BeFalse();
+            plaintext.Should().BeNull();
+        }
+
+        for (int i = 1; i <= 3; i++)
+        {
+            string[] fields = encrypted.Split(':');
+            fields[i] = "!";
+            string malformed = string.Join(':', fields);
+            AesGcmUtil.TryDecrypt(malformed, key, out plaintext, expectedPrefix: "custom").Should().BeFalse();
+            plaintext.Should().BeNull();
+            Action decrypt = () => AesGcmUtil.Decrypt(malformed, key, expectedPrefix: "custom");
+            decrypt.Should().Throw<FormatException>();
+        }
+    }
+
+    [Test]
     public void TryDecrypt_returns_false_for_malformed_payload()
     {
         bool result = AesGcmUtil.TryDecrypt("not-encrypted", "example-development-test-key", out string? plaintext);

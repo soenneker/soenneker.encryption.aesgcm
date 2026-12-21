@@ -80,10 +80,20 @@ public static class AesGcmUtil
             throw new ArgumentException("AES-GCM encrypted value is required.", nameof(encryptedValue));
 
         ValidatePrefix(expectedPrefix);
-        ReadOnlySpan<char> value = encryptedValue;
+        return DecryptCore(encryptedValue, keyMaterial, associatedData, expectedPrefix, throwOnFormatError: true)!;
+    }
+
+    private static string? DecryptCore(ReadOnlySpan<char> value, string keyMaterial, string? associatedData, string expectedPrefix,
+        bool throwOnFormatError)
+    {
         Span<Range> parts = stackalloc Range[5];
         if (value.Split(parts, ':') != 4 || !value[parts[0]].SequenceEqual(expectedPrefix))
-            throw new FormatException("AES-GCM payload is not in a supported encrypted format.");
+        {
+            if (throwOnFormatError)
+                throw new FormatException("AES-GCM payload is not in a supported encrypted format.");
+
+            return null;
+        }
 
         Span<byte> nonce = stackalloc byte[AesGcmConstants.NonceSizeInBytes];
         Span<byte> tag = stackalloc byte[AesGcmConstants.TagSizeInBytes];
@@ -94,10 +104,13 @@ public static class AesGcmUtil
         Span<byte> buffer = size <= _stackLimit ? stackalloc byte[size] : (rented = ArrayPool<byte>.Shared.Rent(size)).AsSpan(0, size);
         try
         {
-            int nonceLength = DecodeField(value[parts[1]], nonce);
-            int dataLength = DecodeField(ciphertext, buffer[..capacity]);
-            int tagLength = DecodeField(value[parts[3]], tag);
-            AesGcmEncryptedPayload.ValidateLengths(nonceLength, tagLength);
+            int nonceLength = DecodeField(value[parts[1]], nonce, throwOnFormatError);
+            int dataLength = DecodeField(ciphertext, buffer[..capacity], throwOnFormatError);
+            int tagLength = DecodeField(value[parts[3]], tag, throwOnFormatError);
+            if (throwOnFormatError)
+                AesGcmEncryptedPayload.ValidateLengths(nonceLength, tagLength);
+            else if (nonceLength != nonce.Length || tagLength != tag.Length || dataLength < 0)
+                return null;
 
             Span<byte> data = buffer[..dataLength];
             Span<byte> aad = buffer[capacity..];
@@ -126,8 +139,14 @@ public static class AesGcmUtil
     {
         try
         {
-            plaintext = Decrypt(encryptedValue, keyMaterial, associatedData, expectedPrefix);
-            return true;
+            if (keyMaterial.IsNullOrWhiteSpace() || !IsValidPrefix(expectedPrefix))
+            {
+                plaintext = null;
+                return false;
+            }
+
+            plaintext = DecryptCore(encryptedValue, keyMaterial, associatedData, expectedPrefix, throwOnFormatError: false);
+            return plaintext is not null;
         }
         catch (Exception ex) when (ex is ArgumentException or CryptographicException or FormatException
                                        or InvalidOperationException)
@@ -338,10 +357,13 @@ public static class AesGcmUtil
         remaining = remaining[(written + 1)..];
     }
 
-    private static int DecodeField(ReadOnlySpan<char> field, Span<byte> destination)
+    private static int DecodeField(ReadOnlySpan<char> field, Span<byte> destination, bool throwOnFormatError)
     {
         if (Convert.TryFromBase64Chars(field, destination, out int written))
             return written;
+
+        if (!throwOnFormatError)
+            return -1;
 
         // Distinguish a valid but oversized nonce or tag from malformed Base64.
         if (Base64.IsValid(field, out int length))
@@ -356,9 +378,11 @@ public static class AesGcmUtil
             throw new ArgumentException("AES key material is required.", nameof(keyMaterial));
     }
 
+    private static bool IsValidPrefix(string prefix) => !prefix.IsNullOrWhiteSpace() && !prefix.Contains(':');
+
     private static void ValidatePrefix(string prefix)
     {
-        if (prefix.IsNullOrWhiteSpace() || prefix.ContainsAny(':'))
+        if (!IsValidPrefix(prefix))
             throw new ArgumentException("AES-GCM payload prefix is required and cannot contain ':'.", nameof(prefix));
     }
 
